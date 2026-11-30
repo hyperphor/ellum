@@ -295,3 +295,30 @@
    (llm/object-schema {:name (llm/string-schema "full name")
                         :age (llm/number-schema "age in years")}
                        :required ["name" "age"])))
+
+(deftest test-anthropic-server-tools
+  (testing "the answer is the text after the last server-tool block, citation splits joined"
+    (let [raw {:content [{:type "text" :text "Let me search."}
+                         {:type "server_tool_use" :id "s1" :name "web_search" :input {:query "q"}}
+                         {:type "web_search_tool_result" :tool_use_id "s1" :content []}
+                         {:type "text" :text "The answer is "}
+                         {:type "text" :text "42" :citations [{:url "u"}]}
+                         {:type "text" :text "."}]
+               :stop_reason "end_turn"}]
+      (is (= "The answer is 42." (:content (anthropic/normalize-response raw))))))
+  (testing "a paused turn is resumed with its content; server tools and options reach the request"
+    (let [paused [{:type "server_tool_use" :id "s1" :name "web_search" :input {:query "q"}}]
+          sent   (atom [])
+          rounds (atom [])]
+      (with-redefs [anthropic/api-post (fn [_ body _]
+                                         (swap! sent conj [body anthropic/*api-key* anthropic/*timeout*])
+                                         (if (= 1 (count @sent))
+                                           {:content paused :stop_reason "pause_turn"}
+                                           {:content [{:type "text" :text "done"}] :stop_reason "end_turn"}))]
+        (is (= "done" (llm/query :anthropic "hi" :server-tools [anthropic/web-search] :api-key "k"
+                                 :timeout 1000 :on-round #(swap! rounds conj (:stop-reason %))))))
+      (let [[[b1 k t] [b2]] @sent]
+        (is (= ["k" 1000] [k t]))
+        (is (= [anthropic/web-search] (:tools b1)))
+        (is (= {:role "assistant" :content paused} (last (:messages b2)))))
+      (is (= [:pause_turn :stop] @rounds)))))

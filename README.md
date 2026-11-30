@@ -14,3 +14,4 @@ see usage.clj
 0.1.0 translated from Ellmer
 0.1.2  use as library in alzabo, pici/okc
 0.1.3 Renamed to Ellum
+0.1.7  Anthropic server tools (web search/fetch), pause_turn resumption, per-call :api-key :timeout :on-round

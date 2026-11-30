@@ -123,6 +123,8 @@
                   RAG via the Responses API file_search tool; also
                   :max-num-results, :include-search-results, :previous-response-id
     :max-tokens - max tokens in response (default 4096)
+    :server-tools - (:anthropic) raw server tool specs, e.g. anthropic/web-search
+    :api-key :timeout (ms) :on-round - (:anthropic) see anthropic/complete
 
   Response keys:
     :content    - string text of response (nil if only tool calls)
@@ -181,14 +183,12 @@
 (defn query
   "Convenience: single-turn user query, returns text content string.
   provider can be :openai, :anthropic, or a custom source from make-source.
-  Throws if the provider returns no content (e.g. a refusal or content filter)."
-  [provider text & {:keys [model system max-tokens tools]}]
-  (-> (complete (cond-> {:provider provider
-                         :messages [{:role :user :content text}]}
-                  model (assoc :model model)
-                  system (assoc :system system)
-                  max-tokens (assoc :max-tokens max-tokens)
-                  tools (assoc :tools tools)))
+  Throws if the provider returns no content (e.g. a refusal or content filter).
+  Options (:model :system :max-tokens :tools, and any other request key) go into the request."
+  [provider text & {:as opts}]
+  (-> (complete (merge (into {} (remove (comp nil? val)) opts)
+                       {:provider provider
+                        :messages [{:role :user :content text}]}))
       ensure-content))
 
 ;;; Agentic loop — run tool calls until :stop

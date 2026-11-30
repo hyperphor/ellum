@@ -9,8 +9,13 @@
 (def base-url "https://api.anthropic.com/v1")
 (def api-version "2023-06-01")
 
+(def ^:dynamic *api-key* "Per-call API key (bound from a request's :api-key); nil means env." nil)
+
+(def ^:dynamic *timeout* "Per-request timeout in ms (bound from a request's :timeout); nil means none." nil)
+
 (defn api-key []
-  (or (env/env :anthropic-api-key)
+  (or *api-key*
+      (env/env :anthropic-api-key)
       (throw (ex-info "ANTHROPIC_API_KEY not set" {}))))
 
 (defn- base-headers []
@@ -28,10 +33,11 @@
 (defn api-post
   [path body & [extra-headers]]
   (:body (client/post (str base-url path)
-                      {:body (json/write-str body)
-                       :content-type :application/json
-                       :headers (merge (base-headers) extra-headers)
-                       :as :json})))
+                      (cond-> {:body (json/write-str body)
+                               :content-type :application/json
+                               :headers (merge (base-headers) extra-headers)
+                               :as :json}
+                        *timeout* (assoc :timeout *timeout*)))))
 
 (defn api-post-stream
   [path body & [extra-headers]]
@@ -202,14 +208,26 @@
     "refusal" :refusal
     (keyword stop-reason)))
 
+;;; Server tools (web_search, web_fetch, ...) run on Anthropic's side; their blocks come back
+;;; in the response. With them, the answer is the text after the last one, and citations split
+;;; it into adjacent text blocks that join with no separator.
+
+(def web-search "Server tool: web search." {:type "web_search_20260209" :name "web_search"})
+(def web-fetch "Server tool: web fetch." {:type "web_fetch_20260209" :name "web_fetch"})
+
+(defn- server-block? [{:keys [type]}]
+  (or (= type "server_tool_use") (str/ends-with? (str type) "_tool_result")))
+
+(defn- answer-text [blocks]
+  (if (or (some server-block? blocks) (some :citations blocks))
+    (->> (reverse blocks) (take-while #(= "text" (:type %))) reverse (map :text) str/join not-empty)
+    (->> blocks (keep content-block->text) (str/join "\n") not-empty)))
+
 (defn normalize-response
   "Convert a raw Anthropic Messages response to the ellum normalized format."
   [response]
   (let [content-blocks (:content response)
-        text (->> content-blocks
-                  (keep content-block->text)
-                  (clojure.string/join "\n")
-                  not-empty)
+        text (answer-text content-blocks)
         tool-calls (->> content-blocks
                         (keep content-block->tool-call)
                         not-empty)
@@ -293,28 +311,44 @@
 (defn- mcp-request-body
   "The :tools/:mcp_servers/beta-header pieces of a request, given ellum-style
   :tools and :mcp-servers ({:name :url :authorization-token} maps)."
-  [tools mcp-servers]
+  [tools mcp-servers & [server-tools]]
   {:tools (not-empty (vec (concat (map mcp-server->toolset mcp-servers)
-                                  (map serialize-tool tools))))
+                                  (map serialize-tool tools)
+                                  server-tools)))
    :mcp_servers (when mcp-servers (mapv mcp-server->anthropic mcp-servers))
    :headers (when mcp-servers {"anthropic-beta" mcp-beta-header})})
+
+(def max-pause-rounds "Resumptions of a paused server-tool turn before giving up." 5)
 
 (defn complete
   "Call Anthropic Messages API.
   req keys: :model :messages :system :tools :max-tokens :stream
   :mcp-servers - seq of {:name :url :authorization-token} to call tools on a
-  remote MCP server via Anthropic's MCP connector (beta). See design/mcp.md."
-  [{:keys [model messages system tools mcp-servers max-tokens]
+  remote MCP server via Anthropic's MCP connector (beta). See design/mcp.md.
+  :server-tools - raw server tool specs, e.g. [web-search web-fetch]; a paused turn is resumed
+  :api-key, :timeout (ms) - per call
+  :on-round - called with {:round n :stop-reason kw :ms n} after each API request"
+  [{:keys [model messages system tools mcp-servers server-tools max-tokens api-key timeout on-round]
     :or {model default-model max-tokens 4096}}]
-  (let [{:keys [tools mcp_servers headers]} (mcp-request-body tools mcp-servers)
-        body (cond-> {:model model
-                      :max_tokens max-tokens
-                      :messages (mapv message->anthropic messages)}
-               system (assoc :system system)
-               tools (assoc :tools tools)
-               mcp_servers (assoc :mcp_servers mcp_servers))]
-    (-> (api-post "/messages" body headers)
-        normalize-response)))
+  (binding [*api-key* (or api-key *api-key*)
+            *timeout* (or timeout *timeout*)]
+    (let [{:keys [tools mcp_servers headers]} (mcp-request-body tools mcp-servers server-tools)
+          body (cond-> {:model model
+                        :max_tokens max-tokens
+                        :messages (mapv message->anthropic messages)}
+                 system (assoc :system system)
+                 tools (assoc :tools tools)
+                 mcp_servers (assoc :mcp_servers mcp_servers))]
+      ;; A long server-tool turn stops with pause_turn: send its content back to resume it.
+      (loop [body body, n 1]
+        (let [t0   (System/currentTimeMillis)
+              raw  (api-post "/messages" body headers)
+              resp (normalize-response raw)]
+          (when on-round
+            (on-round {:round n :stop-reason (:stop-reason resp) :ms (- (System/currentTimeMillis) t0)}))
+          (if (and (= :pause_turn (:stop-reason resp)) (<= n max-pause-rounds))
+            (recur (update body :messages conj {:role "assistant" :content (:content raw)}) (inc n))
+            resp))))))
 
 (defn complete-stream
   "Call Anthropic Messages API with streaming.
