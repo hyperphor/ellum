@@ -56,6 +56,10 @@
 
 (defonce ^:private custom-providers (atom {}))
 
+(def ^:private endpoint-keys
+  "make-source options that point an :openai source at another OpenAI-compatible service."
+  [:base-url :api-key :api-key-env :headers])
+
 (defn make-source
   "Register a customized LLM provider derived from `:base-provider` (eg
   :anthropic or :openai), with any of these baked in:
@@ -68,6 +72,19 @@
     :vector-store-ids - (:openai) prepended to any a call specifies; enables
                      RAG via the Responses API file_search tool
     :max-num-results  - (:openai) file_search result cap, unless the call sets one
+    :base-url      - (:openai) send requests to this OpenAI-compatible service
+                     instead of OpenAI (Gemini, OpenRouter, LiteLLM, Ollama, ...).
+                     Such a source needs a model: give :default-model, or every
+                     call must pass :model (OpenAI's default model is not sent
+                     to another service)
+    :api-key-env   - (:openai) environ keyword, or vector of them tried in order,
+                     naming where that service's key lives, eg :gemini-api-key
+    :api-key       - (:openai) the key itself; prefer :api-key-env, since a key
+                     in a map is easy to log
+    :headers       - (:openai) extra HTTP headers for that service
+  Only the chat-completions path is meant to work against another service
+  (complete, complete-stream, list-models, query, run-agent, chat); the
+  Responses API, files and vector stores are OpenAI's.
 
   Returns the provider keyword. Use it (or, equivalently, the :keyword you
   gave) as :provider anywhere a provider is accepted — core/complete,
@@ -75,6 +92,10 @@
   [{:keys [base-provider] custom-keyword :keyword :as config}]
   (when-not base-provider
     (throw (ex-info "make-source requires :base-provider" {:config config})))
+  (when (and (not= base-provider :openai) (seq (select-keys config endpoint-keys)))
+    (throw (ex-info (str "make-source: " (pr-str (vec (keys (select-keys config endpoint-keys))))
+                         " are only supported with :base-provider :openai, not " (pr-str base-provider))
+                    {:config (dissoc config :api-key)})))
   (let [kw (or custom-keyword (keyword (str (gensym "custom-provider-"))))]
     (swap! custom-providers assoc kw (dissoc config :keyword))
     kw))
@@ -95,15 +116,38 @@
   Otherwise req unchanged."
   [req]
   (if-let [{:keys [base-provider system-prompt mcp-servers default-model
-                   vector-store-ids max-num-results]}
+                   vector-store-ids max-num-results] :as config}
            (custom-provider-config (:provider req))]
-    (cond-> (assoc req :provider base-provider)
-      (and system-prompt (not (:system req))) (assoc :system system-prompt)
-      mcp-servers (assoc :mcp-servers (into (vec mcp-servers) (:mcp-servers req)))
-      vector-store-ids (assoc :vector-store-ids (into (vec vector-store-ids) (:vector-store-ids req)))
-      (and max-num-results (not (:max-num-results req))) (assoc :max-num-results max-num-results)
-      (and default-model (not (:model req))) (assoc :model default-model))
+    (let [endpoint (not-empty (select-keys config endpoint-keys))]
+      (cond-> (assoc req :provider base-provider)
+        (and system-prompt (not (:system req))) (assoc :system system-prompt)
+        mcp-servers (assoc :mcp-servers (into (vec mcp-servers) (:mcp-servers req)))
+        vector-store-ids (assoc :vector-store-ids (into (vec vector-store-ids) (:vector-store-ids req)))
+        (and max-num-results (not (:max-num-results req))) (assoc :max-num-results max-num-results)
+        (and default-model (not (:model req))) (assoc :model default-model)
+        (and endpoint (not (:endpoint req))) (assoc :endpoint endpoint)))
     req))
+
+(defn- prepare
+  "apply-custom-provider, then refuse a request headed for another OpenAI-compatible
+  service without a :model: the :openai default model would be sent to a service that
+  doesn't have it, and the error that comes back says nothing about why."
+  [req]
+  (let [prepared (apply-custom-provider req)]
+    (when (and (:base-url (:endpoint prepared)) (not (:model prepared)))
+      (throw (ex-info (str "No :model for provider " (pr-str (:provider req)) ", which sends requests to "
+                           (:base-url (:endpoint prepared)) ". Pass :model, or register the source with :default-model.")
+                      {:provider (:provider req) :base-url (:base-url (:endpoint prepared))})))
+    prepared))
+
+;; Gemini speaks the OpenAI chat-completions protocol at this URL, so it is an :openai source with
+;; a different base URL and key. No default model: Google retires and renames them, and a name
+;; baked in here would go stale. Pass :model, or re-register with make-source to give a :default-model.
+;; The key is read from GEMINI_API_KEY, or else GOOGLE_API_KEY.
+(make-source {:keyword :gemini
+              :base-provider :openai
+              :base-url "https://generativelanguage.googleapis.com/v1beta/openai"
+              :api-key-env [:gemini-api-key :google-api-key]})
 
 ;;; Public API
 
@@ -140,19 +184,21 @@
 
   :provider may also be a custom source registered via make-source."
   [req]
-  (-complete (apply-custom-provider req)))
+  (-complete (prepare req)))
 
 (defn complete-stream
   "Like complete but streams SSE events as a lazy seq."
   [req]
-  (-complete-stream (apply-custom-provider req)))
+  (-complete-stream (prepare req)))
 
 (defn list-models
   "List available models for a provider (:openai or :anthropic, or a custom
-  source registered via make-source).
+  source registered via make-source, eg :gemini).
   Returns a vector of {:id :created :raw} (:name also present for :anthropic)."
   [provider]
-  (-list-models (resolve-provider provider)))
+  (if-let [endpoint (not-empty (select-keys (custom-provider-config provider) endpoint-keys))]
+    (openai/normalize-models (openai/list-models endpoint))
+    (-list-models (resolve-provider provider))))
 
 (defn key-status
   "Get the current rate-limit standing for a provider's API key.

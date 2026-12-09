@@ -9,24 +9,65 @@
 (def default-model "gpt-4.1")
 (def base-url "https://api.openai.com/v1")
 
+;;; Other OpenAI-compatible services
+;;;
+;;; Many services (Gemini, OpenRouter, LiteLLM, Ollama, vLLM, ...) speak the OpenAI chat-completions
+;;; protocol at a different URL with a different key. `*endpoint*` points this namespace at one of
+;;; them. It is bound by the entry points below from an `:endpoint` key on the request, so callers
+;;; pass data and never touch the binding; `core/make-source` builds the `:endpoint` for a named source.
+;;;
+;;; Only the chat-completions path (`complete`, `complete-stream`, `list-models`) is meant to work
+;;; against another service. The Responses API, files and vector stores are OpenAI's own.
+
+(def ^:dynamic *endpoint*
+  "nil means OpenAI itself. Otherwise a map, every key optional except that something must supply a key:
+    :base-url     - eg \"https://generativelanguage.googleapis.com/v1beta/openai\" (a trailing slash is ignored)
+    :api-key-env  - an environ keyword, or a vector of them tried in order, eg :gemini-api-key
+    :api-key      - the key itself. Prefer :api-key-env: a key in a request map is easy to log.
+    :headers      - extra HTTP headers. OpenAI's \"OpenAI-Beta\" header is NOT sent to another endpoint."
+  nil)
+
+(defn current-base-url
+  "The base URL in force, with any trailing slash removed."
+  []
+  (str/replace (or (:base-url *endpoint*) base-url) #"/+$" ""))
+
+(defn- env-var-name [k]
+  (-> (name k) str/upper-case (str/replace "-" "_")))
+
 (defn api-key []
-  (or (env/env :openai-api-key)
-      (throw (ex-info "OPENAI_API_KEY not set" {}))))
+  (let [{:keys [api-key api-key-env]} *endpoint*]
+    (cond
+      api-key api-key
+      api-key-env (let [ks (if (sequential? api-key-env) api-key-env [api-key-env])]
+                    (or (some env/env ks)
+                        (throw (ex-info (str (str/join " or " (map env-var-name ks)) " not set")
+                                        {:endpoint (dissoc *endpoint* :api-key)}))))
+      :else (or (env/env :openai-api-key)
+                (throw (ex-info "OPENAI_API_KEY not set" {}))))))
 
 (defn- auth-headers []
-  {"Authorization" (str "Bearer " (api-key))
-   "OpenAI-Beta" "assistants=v2"})
+  (if *endpoint*
+    (merge {"Authorization" (str "Bearer " (api-key))} (:headers *endpoint*))
+    {"Authorization" (str "Bearer " (api-key))
+     "OpenAI-Beta" "assistants=v2"}))
+
+(defmacro ^:private with-endpoint
+  "Run body with `*endpoint*` bound from the request's :endpoint, keeping an already-bound one if the request has none."
+  [req & body]
+  `(binding [*endpoint* (or (:endpoint ~req) *endpoint*)]
+     ~@body))
 
 (defn api-get
   [path params]
-  (:body (client/get (str base-url path)
+  (:body (client/get (str (current-base-url) path)
                      {:query-params params
                       :headers (auth-headers)
                       :as :json})))
 
 (defn api-post
   [path body]
-  (:body (client/post (str base-url path)
+  (:body (client/post (str (current-base-url) path)
                       {:body (json/write-str body)
                        :content-type :application/json
                        :headers (auth-headers)
@@ -34,14 +75,16 @@
 
 (defn api-post-stream
   [path body]
-  (:body (client/post (str base-url path)
+  (:body (client/post (str (current-base-url) path)
                       {:body (json/write-str body)
                        :content-type :application/json
                        :headers (auth-headers)
                        :as :stream})))
 
-(defn list-models []
-  (api-get "/models" {}))
+(defn list-models
+  "Raw /models response. With an endpoint map, lists that service's models."
+  ([] (api-get "/models" {}))
+  ([endpoint] (with-endpoint {:endpoint endpoint} (list-models))))
 
 (defn normalize-models
   "Convert a raw OpenAI /models list response to a vector of normalized model maps."
@@ -141,7 +184,7 @@
                         (max-tokens-key model) max-tokens}
                  tools (assoc :tools (mapv serialize-tool tools))
                  response-format (assoc :response_format response-format))]
-      (-> (api-post "/chat/completions" body)
+      (-> (with-endpoint req (api-post "/chat/completions" body))
           normalize-response))))
 
 (defn complete-stream
@@ -159,7 +202,8 @@
                         (max-tokens-key model) max-tokens
                         :stream true}
                  tools (assoc :tools (mapv serialize-tool tools)))]
-      (util/parse-sse-stream (api-post-stream "/chat/completions" body)))))
+      ;; the request is made eagerly inside the binding; only the parsing of the stream is lazy
+      (util/parse-sse-stream (with-endpoint req (api-post-stream "/chat/completions" body))))))
 
 ;;; Responses API (newer OpenAI API)
 
@@ -285,7 +329,7 @@
   "Call the Responses API with an ellum request. Extra req keys:
   :vector-store-ids :max-num-results :include-search-results :previous-response-id"
   [req]
-  (-> (api-post "/responses" (responses-request-body req))
+  (-> (with-endpoint req (api-post "/responses" (responses-request-body req)))
       normalize-responses-response))
 
 (defn complete-responses-stream
@@ -293,26 +337,28 @@
   (text arrives in events of :type \"response.output_text.delta\")."
   [req]
   (util/parse-sse-stream
-   (api-post-stream "/responses" (assoc (responses-request-body req) :stream true))))
+   (with-endpoint req
+     (api-post-stream "/responses" (assoc (responses-request-body req) :stream true)))))
 
 (defn submit-response
   "Submit `req` as a :background Responses request; returns raw {:id :status ...}.
   Use `await-response` + `normalize-responses-response` to collect the result."
   [req]
-  (api-post "/responses" (assoc (responses-request-body req) :background true)))
+  (with-endpoint req
+    (api-post "/responses" (assoc (responses-request-body req) :background true))))
 
 ;;; Files
 
 (defn- api-delete
   [path]
-  (:body (client/delete (str base-url path)
+  (:body (client/delete (str (current-base-url) path)
                         {:headers (auth-headers)
                          :as :json})))
 
 (defn upload-file
   "Upload a local file (path or java.io.File) for use with vector stores. Returns raw file object."
   [file & {:keys [purpose] :or {purpose "assistants"}}]
-  (:body (client/post (str base-url "/files")
+  (:body (client/post (str (current-base-url) "/files")
                       {:multipart [{:name "purpose" :content purpose}
                                    {:name "file" :content (io/file file)}]
                        :headers (auth-headers)
@@ -327,7 +373,7 @@
 (defn get-file-content
   "Raw content of an uploaded file, as a string."
   [file-id]
-  (:body (client/get (str base-url "/files/" file-id "/content")
+  (:body (client/get (str (current-base-url) "/files/" file-id "/content")
                      {:headers (auth-headers)
                       :as :string})))
 
