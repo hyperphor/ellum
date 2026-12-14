@@ -28,6 +28,7 @@ Many services speak OpenAI's chat-completions protocol at a different URL with a
 ```clojure
 (core/query :gemini "hello" :model "<a Gemini model name>")
 (core/list-models :gemini)
+(core/list-models :gemini {:chat-only? true})   ; drops embedding, speech, image, video and similar models
 ```
 
 - There is no default model for `:gemini`, and a source with a `:base-url` and no `:default-model` refuses a call

@@ -4,7 +4,9 @@
             [hyperphor.ellum.chat :as chat]
             [hyperphor.ellum.tools :as tools]
             [hyperphor.ellum.schema :as schema]
-            [hyperphor.ellum.util :as util]))
+            [hyperphor.ellum.util :as util]
+            [clojure.string :as str]
+            [environ.core :as env]))
 
 ;;; Provider dispatch
 
@@ -191,14 +193,59 @@
   [req]
   (-complete-stream (prepare req)))
 
+(def ^:private non-chat-model
+  "Words in a model id that mark it as something other than a text chat model."
+  (re-pattern (str "(?i)embed|whisper|tts|transcribe|audio|realtime|(^|-)live(-|$)|translate"   ; speech
+                   "|dall-e|image|imagen|banana|veo|sora|lyria|genie"                      ; pictures, video, music, worlds
+                   "|moderation|computer-use|robotics|deep-research|antigravity|aqa"       ; neither chat nor plain text
+                   "|^davinci|^babbage")))                                                 ; legacy completions
+
+(defn chat-model?
+  "False when a model's id marks it as something `complete` can't usefully call: embeddings,
+  speech, images, video, moderation, legacy completions. Judged from the name alone, since no
+  provider's /models says what a model does; an unfamiliar name counts as a chat model."
+  [id]
+  (not (re-find non-chat-model (str id))))
+
 (defn list-models
   "List available models for a provider (:openai or :anthropic, or a custom
   source registered via make-source, eg :gemini).
-  Returns a vector of {:id :created :raw} (:name also present for :anthropic)."
+  Returns a vector of {:id :created :raw} (:name also present for :anthropic), sorted by :id.
+  opts:
+    :chat-only? - keep only models that pass `chat-model?`
+  Throws if the provider's key isn't set or the provider refuses the request; the message says which."
+  ([provider] (list-models provider {}))
+  ([provider {:keys [chat-only?]}]
+   (let [models (if-let [endpoint (not-empty (select-keys (custom-provider-config provider) endpoint-keys))]
+                  (openai/normalize-models (openai/list-models endpoint))
+                  (-list-models (resolve-provider provider)))]
+     (->> models
+          (filter #(or (not chat-only?) (chat-model? (:id %))))
+          (sort-by :id)
+          vec))))
+
+(defn- env-var-name [k]
+  (-> (name k) str/upper-case (str/replace "-" "_")))
+
+(defn key-env-vars
+  "The environment variables a provider's API key is read from, in the order tried,
+  eg [\"GEMINI_API_KEY\" \"GOOGLE_API_KEY\"] for :gemini. Empty if the source carries its own key."
   [provider]
-  (if-let [endpoint (not-empty (select-keys (custom-provider-config provider) endpoint-keys))]
-    (openai/normalize-models (openai/list-models endpoint))
-    (-list-models (resolve-provider provider))))
+  (let [{:keys [api-key api-key-env]} (custom-provider-config provider)]
+    (cond
+      api-key []
+      api-key-env (mapv env-var-name (if (sequential? api-key-env) api-key-env [api-key-env]))
+      :else (case (resolve-provider provider)
+              :anthropic ["ANTHROPIC_API_KEY"]
+              :openai ["OPENAI_API_KEY"]
+              []))))
+
+(defn has-key?
+  "True if an API key for provider is configured."
+  [provider]
+  (boolean (or (:api-key (custom-provider-config provider))
+               (some #(not (str/blank? (env/env (keyword (str/lower-case (str/replace % "_" "-"))))))
+                     (key-env-vars provider)))))
 
 (defn key-status
   "Get the current rate-limit standing for a provider's API key.

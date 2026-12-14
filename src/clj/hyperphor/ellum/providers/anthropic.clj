@@ -47,8 +47,17 @@
                        :headers (merge (base-headers) extra-headers)
                        :as :stream})))
 
-(defn list-models []
-  (api-get "/models" {}))
+(defn list-models
+  "Raw /models response, every page of it: {:data [...]}. Anthropic returns 20 a page unless asked for more."
+  []
+  (loop [after-id nil
+         acc []]
+    (let [{:keys [data has_more last_id]} (api-get "/models" (cond-> {:limit 1000}
+                                                                 after-id (assoc :after_id after-id)))
+          acc (into acc data)]
+      (if (and has_more last_id)
+        (recur last_id acc)
+        {:data acc}))))
 
 ;;; Key status (rate limits) and billing. Mostly unused.
 

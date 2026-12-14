@@ -87,9 +87,10 @@
   ([endpoint] (with-endpoint {:endpoint endpoint} (list-models))))
 
 (defn normalize-models
-  "Convert a raw OpenAI /models list response to a vector of normalized model maps."
+  "Convert a raw OpenAI /models list response to a vector of normalized model maps.
+  Gemini's ids come back as \"models/gemini-...\"; the prefix is dropped, since :model wants the bare name."
   [response]
-  (mapv (fn [m] {:id (:id m) :created (:created m) :raw m})
+  (mapv (fn [m] {:id (str/replace (str (:id m)) #"^models/" "") :created (:created m) :raw m})
         (:data response)))
 
 ;;; Normalization
