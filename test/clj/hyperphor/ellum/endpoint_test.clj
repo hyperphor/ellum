@@ -150,3 +150,18 @@
     (let [e (try (llm/make-source {:base-provider :anthropic :api-key "secret-key"})
                  (catch clojure.lang.ExceptionInfo e e))]
       (is (not (re-find #"secret-key" (pr-str (ex-data e))))))))
+
+(deftest which-token-limit-is-sent
+  (let [calls (atom [])
+        sent-key (fn [provider model]
+                   (reset! calls [])
+                   (ask provider :model model :max-tokens 100)
+                   (let [body (json/read-str (:body (nth (first @calls) 2)) :key-fn keyword)]
+                     (first (filter #{:max_tokens :max_completion_tokens} (keys body)))))]
+    (capturing calls {:openai-api-key "sk" :gemini-api-key "g"}
+      (testing "OpenAI itself always gets max_completion_tokens, whatever the model's name"
+        (doseq [m ["gpt-4o" "gpt-4.1" "chat-latest" "gpt-6.1-terra" "o3" "some-new-name"]]
+          (is (= :max_completion_tokens (sent-key :openai m)) m)))
+      (testing "another service gets max_tokens, unless it's proxying an OpenAI reasoning model"
+        (is (= :max_tokens (sent-key :gemini "gemini-2.5-pro")))
+        (is (= :max_completion_tokens (sent-key :gemini "gpt-6.1-terra")))))))

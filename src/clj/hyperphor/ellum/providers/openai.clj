@@ -159,13 +159,17 @@
 
 ;;; Main complete function
 
-;; o-series and gpt-5.x ("reasoning") models reject `max_tokens` on chat
-;; completions -- they want `max_completion_tokens` instead.
+;; OpenAI deprecated `max_tokens` on chat completions for `max_completion_tokens`, which every one
+;; of its chat models takes, and its reasoning models (o-series, gpt-5 and later) refuse `max_tokens`.
+;; So OpenAI itself always gets `max_completion_tokens`. Other OpenAI-compatible services may only
+;; know `max_tokens`, so they get that, unless the model is an OpenAI reasoning model being proxied.
 (defn- reasoning-model? [model]
-  (boolean (re-find #"^(o\d|gpt-5)" model)))
+  (boolean (re-find #"^(o\d|gpt-[5-9]|gpt-\d\d)" (str model))))
 
-(defn- max-tokens-key [model]
-  (if (reasoning-model? model) :max_completion_tokens :max_tokens))
+(defn- max-tokens-key [req]
+  (if (not (or (:endpoint req) *endpoint*))
+    :max_completion_tokens
+    (if (reasoning-model? (:model req)) :max_completion_tokens :max_tokens)))
 
 (declare complete-responses complete-responses-stream)
 
@@ -182,7 +186,7 @@
           all-messages (concat system-msg messages)
           body (cond-> {:model model
                         :messages (messages->openai all-messages)
-                        (max-tokens-key model) max-tokens}
+                        (max-tokens-key (assoc req :model model)) max-tokens}
                  tools (assoc :tools (mapv serialize-tool tools))
                  response-format (assoc :response_format response-format))]
       (-> (with-endpoint req (api-post "/chat/completions" body))
@@ -200,7 +204,7 @@
           all-messages (concat system-msg messages)
           body (cond-> {:model model
                         :messages (messages->openai all-messages)
-                        (max-tokens-key model) max-tokens
+                        (max-tokens-key (assoc req :model model)) max-tokens
                         :stream true}
                  tools (assoc :tools (mapv serialize-tool tools)))]
       ;; the request is made eagerly inside the binding; only the parsing of the stream is lazy
