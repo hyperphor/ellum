@@ -44,4 +44,6 @@ Many services speak OpenAI's chat-completions protocol at a different URL with a
 0.1.2  use as library in alzabo, pici/okc
 0.1.3 Renamed to Ellum
 0.1.7  Anthropic server tools (web search/fetch), pause_turn resumption, per-call :api-key :timeout :on-round
-unreleased  other OpenAI-compatible services: :base-url :api-key-env :headers on make-source, per-request :endpoint, built-in :gemini
+0.1.8  other OpenAI-compatible services: :base-url :api-key-env :headers on make-source, per-request :endpoint, built-in :gemini;
+       HTTP errors carry the provider's message; list-models :chat-only?, every Anthropic page; key-env-vars, has-key?;
+       max_completion_tokens always sent to OpenAI
