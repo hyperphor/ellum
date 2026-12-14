@@ -25,14 +25,14 @@
 
 (defn api-get
   [path params]
-  (:body (client/get (str base-url path)
+  (:body (util/request client/get (str base-url path)
                      {:query-params params
                       :headers (base-headers)
                       :as :json})))
 
 (defn api-post
   [path body & [extra-headers]]
-  (:body (client/post (str base-url path)
+  (:body (util/request client/post (str base-url path)
                       (cond-> {:body (json/write-str body)
                                :content-type :application/json
                                :headers (merge (base-headers) extra-headers)
@@ -41,7 +41,7 @@
 
 (defn api-post-stream
   [path body & [extra-headers]]
-  (:body (client/post (str base-url path)
+  (:body (util/request client/post (str base-url path)
                       {:body (json/write-str body)
                        :content-type :application/json
                        :headers (merge (base-headers) extra-headers)
@@ -63,7 +63,7 @@
 
 (defn admin-api-get
   [path params]
-  (:body (client/get (str base-url path)
+  (:body (util/request client/get (str base-url path)
                      {:query-params params
                       :headers (admin-headers)
                       :as :json})))
@@ -83,7 +83,7 @@
   token budget — this is the 'status' available to a standard API key; full
   billing/cost data requires an Admin API key, see usage-report and cost-report."
   [& {:keys [model] :or {model default-model}}]
-  (let [{:keys [headers]} (client/post (str base-url "/messages")
+  (let [{:keys [headers]} (util/request client/post (str base-url "/messages")
                                        {:body (json/write-str {:model model
                                                                :max_tokens 1
                                                                :messages [{:role "user" :content "hi"}]})

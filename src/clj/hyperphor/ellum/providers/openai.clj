@@ -60,14 +60,14 @@
 
 (defn api-get
   [path params]
-  (:body (client/get (str (current-base-url) path)
+  (:body (util/request client/get (str (current-base-url) path)
                      {:query-params params
                       :headers (auth-headers)
                       :as :json})))
 
 (defn api-post
   [path body]
-  (:body (client/post (str (current-base-url) path)
+  (:body (util/request client/post (str (current-base-url) path)
                       {:body (json/write-str body)
                        :content-type :application/json
                        :headers (auth-headers)
@@ -75,7 +75,7 @@
 
 (defn api-post-stream
   [path body]
-  (:body (client/post (str (current-base-url) path)
+  (:body (util/request client/post (str (current-base-url) path)
                       {:body (json/write-str body)
                        :content-type :application/json
                        :headers (auth-headers)
@@ -351,14 +351,14 @@
 
 (defn- api-delete
   [path]
-  (:body (client/delete (str (current-base-url) path)
+  (:body (util/request client/delete (str (current-base-url) path)
                         {:headers (auth-headers)
                          :as :json})))
 
 (defn upload-file
   "Upload a local file (path or java.io.File) for use with vector stores. Returns raw file object."
   [file & {:keys [purpose] :or {purpose "assistants"}}]
-  (:body (client/post (str (current-base-url) "/files")
+  (:body (util/request client/post (str (current-base-url) "/files")
                       {:multipart [{:name "purpose" :content purpose}
                                    {:name "file" :content (io/file file)}]
                        :headers (auth-headers)
@@ -373,7 +373,7 @@
 (defn get-file-content
   "Raw content of an uploaded file, as a string."
   [file-id]
-  (:body (client/get (str (current-base-url) "/files/" file-id "/content")
+  (:body (util/request client/get (str (current-base-url) "/files/" file-id "/content")
                      {:headers (auth-headers)
                       :as :string})))
 

@@ -13,7 +13,7 @@
 
 (defn api-post
   [body]
-  (:body (client/post base-url
+  (:body (util/request client/post base-url
                       {:body (json/write-str body)
                        :content-type :application/json
                        :headers {"Authorization" (str "Bearer " api-key)}
