@@ -207,6 +207,15 @@
   [id]
   (not (re-find non-chat-model (str id))))
 
+(def providers [:anthropic :openai :gemini])
+
+(defn list-providers
+  []
+  providers)
+
+;;; Memoized, although maybe not always right thing. 
+(def -list-models-memoized (memoize -list-models))
+
 (defn list-models
   "List available models for a provider (:openai or :anthropic, or a custom
   source registered via make-source, eg :gemini).
@@ -218,11 +227,23 @@
   ([provider {:keys [chat-only?]}]
    (let [models (if-let [endpoint (not-empty (select-keys (custom-provider-config provider) endpoint-keys))]
                   (openai/normalize-models (openai/list-models endpoint))
-                  (-list-models (resolve-provider provider)))]
+                  (-list-models-memoized (resolve-provider provider)))]
      (->> models
           (filter #(or (not chat-only?) (chat-model? (:id %))))
           (sort-by :id)
           vec))))
+
+;;; This was defined by CC for Birdbrain
+(defn list-models-ui
+  [provider]
+  (try
+    {:models (mapv :id (list-models provider {:chat-only? true}))
+     :source "provider"}
+    (catch Exception e
+      {:models []
+       :source "unavailable"
+       :note (str "Could not list " (name provider) " models: " (ex-message e))})))
+
 
 (defn- env-var-name [k]
   (-> (name k) str/upper-case (str/replace "-" "_")))
@@ -246,6 +267,38 @@
   (boolean (or (:api-key (custom-provider-config provider))
                (some #(not (str/blank? (env/env (keyword (str/lower-case (str/replace % "_" "-"))))))
                      (key-env-vars provider)))))
+
+(def ^:private model-prefixes
+  "Model name prefixes that say which provider serves the model."
+  [[#"^claude-" :anthropic]
+   [#"^(gpt-|chatgpt-|o\d)" :openai]
+   [#"^(gemini-|gemma-)" :gemini]])
+
+(defn infer-provider
+  "The provider a model id's name says it belongs to (claude-, gpt- or o1..., gemini-
+  or gemma-), or nil."
+  [model]
+  (some (fn [[re p]] (when (re-find re (name model)) p)) model-prefixes))
+
+(defn resolve-model
+  "{:provider :model} for a model given by id alone (keyword or string), or as a map
+  with :model and maybe :provider. The provider comes from the name (infer-provider),
+  or else is the first provider with a key that lists the model. Throws if neither
+  finds one."
+  [thing]
+  (let [{:keys [provider model]} (if (map? thing) thing {:model thing})
+        id (name model)]
+    (cond
+      provider {:provider (keyword provider) :model id}
+      (infer-provider id) {:provider (infer-provider id) :model id}
+      :else (or (some (fn [p]
+                        (when (and (has-key? p)
+                                   (some #{id} (map :id (try (list-models p) (catch Exception _ [])))))
+                          {:provider p :model id}))
+                      providers)
+                (throw (ex-info (str "Can't tell which provider serves " id
+                                     "; give it as {:provider ... :model ...}")
+                                {:model id}))))))
 
 (defn key-status
   "Get the current rate-limit standing for a provider's API key.

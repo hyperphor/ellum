@@ -322,3 +322,12 @@
         (is (= [anthropic/web-search] (:tools b1)))
         (is (= {:role "assistant" :content paused} (last (:messages b2)))))
       (is (= [:pause_turn :stop] @rounds)))))
+
+(deftest resolve-model-test
+  (is (= {:provider :anthropic :model "claude-haiku-5-5"} (llm/resolve-model :claude-haiku-5-5)))
+  (is (= {:provider :openai :model "gpt-6.1-terra"} (llm/resolve-model "gpt-6.1-terra")))
+  (is (= {:provider :openai :model "o4-mini"} (llm/resolve-model :o4-mini)))
+  (is (= {:provider :gemini :model "gemini-3.5-flash-lite"} (llm/resolve-model :gemini-3.5-flash-lite)))
+  (is (= {:provider :openai :model "my-model"} (llm/resolve-model {:provider "openai" :model :my-model})))
+  (with-redefs [llm/has-key? (constantly false)]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Can't tell which provider" (llm/resolve-model :mystery)))))
